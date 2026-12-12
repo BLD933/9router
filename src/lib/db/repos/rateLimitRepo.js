@@ -13,8 +13,12 @@ function scopeWhere({ provider, model, connectionId }, alias = "") {
   return { sql: conditions.length ? conditions.join(" AND ") : "1=1", params };
 }
 
-function usageFor(db, scope, now) {
-  const where = scopeWhere(scope);
+function usageFor(db, scope, now, wildcardConnection = false) {
+  const { connectionId, ...rest } = scope;
+  const base = wildcardConnection && connectionId !== undefined ? scopeWhere(rest) : null;
+  const where = base
+    ? { sql: `${base.sql} AND (connectionId = ? OR connectionId = '')`, params: [...base.params, connectionId] }
+    : scopeWhere(scope);
   const row = db.get(
     `SELECT COALESCE(SUM(CASE WHEN kind='request' AND createdAtMs > ? THEN 1 ELSE 0 END),0) AS rpm,
        COALESCE(SUM(CASE WHEN kind='request' THEN 1 ELSE 0 END),0) AS rpd,
@@ -40,11 +44,11 @@ function check(db, { provider, model, connectionId = "", budgets = {}, promptTok
   // Provider caps aggregate all models/accounts. Explicit model caps apply per account.
   const scopes = [
     { scope: { provider }, budget: budgets[provider] },
-    { scope: { provider, model, connectionId }, budget: budgets[`${provider}/${model}`] },
+    { scope: { provider, model, connectionId }, budget: budgets[`${provider}/${model}`], wildcardConnection: true },
   ];
-  for (const { scope, budget } of scopes) {
+  for (const { scope, budget, wildcardConnection } of scopes) {
     if (!budget || typeof budget !== "object") continue;
-    const usage = usageFor(db, scope, now);
+    const usage = usageFor(db, scope, now, wildcardConnection);
     for (const kind of ["rpm", "rpd", "tpm"]) {
       const cap = budget[kind];
       if (!Number.isFinite(cap) || cap <= 0) continue;
