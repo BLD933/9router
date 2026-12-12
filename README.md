@@ -22,6 +22,29 @@
 </div>
 
 ---
+## 🧩 9Router Extended (this fork)
+
+This is the **9router-extended** fork (branch `9router-extended` of [BLD933/9router](https://github.com/BLD933/9router)), based on upstream 9Router **v0.6.1**. Everything below in this README applies, plus the fork-only additions in the table. Version 0.6.2 of this fork is published on npm as [`@bld_mhd/9router`](https://www.npmjs.com/package/@bld_mhd/9router):
+
+```bash
+npm i -g @bld_mhd/9router
+9router
+```
+
+| Extended feature | What it adds |
+|---|---|
+| **Auto Routing** (`auto`, `auto:fast`, `auto:reliable`) | Text-only routing over administrator-approved free endpoints, scored by TTFT, reliability and quota headroom (Dashboard → Auto Routing) |
+| **Analytics dashboard** | Request/attempt KPIs, hourly traffic and errors, TTFT/latency percentiles, token trends, provider/connection breakdowns, categorized errors, searchable request history, ordered fallback traces |
+| **Request Inspector** | Reveal, edit (system, messages, tools, parameters with section locks and JSON diffs) and replay captured requests from Usage details — replay never executes tools |
+| **Smart combo strategies** | `fastest-ttft`, `lowest-latency`, `highest-success-rate`, `rate-limit-aware` combo routing with exploration of unmeasured models |
+| **Rate-limit budgets** | Persisted sliding-window RPM/RPD/TPM budgets per provider or provider/model, upstream-cooldown honoring, scoped resets in Analytics |
+| **Response cache** | Opt-in, authorization/endpoint-scoped JSON response caching with per-entry TTL and `x-9r-cache` hit/miss/bypass headers |
+| **Provider quirks** | Per-node/provider auth-header overrides, custom header replacement/removal, post-transform body injection/stripping |
+| **On-demand probes** | Authenticated provider/model health probes with timeouts and paid-model protection; no background scheduler |
+
+See [Analytics and routing controls](#analytics-and-routing-controls) below for configuration of budgets, cache, probes and quirks.
+
+---
 
 ## 🤔 Why 9Router?
 
@@ -1594,6 +1617,14 @@ provider authentication is preserved. Body overrides apply after provider-specif
 request transformations. Use the dedicated auth field rather than placing secrets
 in custom headers; unsafe header names/values, oversized configuration, and
 prototype-pollution keys are rejected.
+
+### Auto Routing (extended)
+
+With `autoRoutingEnabled` on, clients can address the virtual models `auto`, `auto:fast`, or `auto:reliable` instead of a named model. Auto routing is text-only (no tools or media), restricted to free endpoints an administrator approves on **Dashboard → Auto Routing**, and still enforces each API key's allowed models. Balanced mode scores approved endpoints by TTFT, reliability and remaining quota headroom; manual drag-and-drop priority breaks ties. Endpoints with exhausted quota are excluded, the response cache is bypassed, and only transient failures before the first response byte are retried on the next candidate. Named models and combos are unaffected.
+
+### Request Inspector (extended)
+
+From **Dashboard → Usage → request details**, an authenticated administrator can reveal a captured request and open the Request Inspector. Drafts are kept in memory, credentials are redacted, and incomplete captures are rejected. You can edit the system prompt, messages, tools and parameters per section (locked sections cannot change), review a JSON diff, and replay the request only after explicit confirmation. Replay sends text-only Chat Completions, Responses or Anthropic requests as JSON through normal routing and never executes tools; it bypasses the response cache, and only replay metadata (no payloads) is retained. Backed by authenticated `POST /api/usage/request-details/[id]/inspect` and `POST /api/usage/request-details/[id]/replay`.
 
 ---
 
