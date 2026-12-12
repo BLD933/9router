@@ -13,6 +13,7 @@
 
 ## Fixes
 - **Persistence**: repair the previously unused cache and limiter scaffolds and add backup-versioned, additive telemetry/cache schema changes without rebuilding existing user tables.
+- **Provider quirks validation**: reject API keys mistakenly saved as an auth/custom header name (credential-shaped or over-64-char names) in the API and dashboard form, with a hint in the editor. At request time such stored values are ignored and default Authorization is kept, so a bad node row no longer causes spurious 401 API_KEY_REQUIRED responses.
 # v0.6.1 (2026-12-11)
 
 ## Features

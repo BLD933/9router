@@ -1,3 +1,5 @@
+import { isSecretLikeHeaderName } from "open-sse/services/providerQuirks.js";
+
 export const EMPTY_PROVIDER_QUIRKS_FORM = {
   authHeaderName: "",
   authHeaderScheme: "bearer",
@@ -29,6 +31,9 @@ function parseObject(text, fieldName) {
 
 export function parseProviderQuirksForm(form) {
   const customHeaders = parseObject(form.customHeadersJson, "Custom headers");
+  const authHeaderName = form.authHeaderName.trim();
+  if (isSecretLikeHeaderName(authHeaderName)) throw new Error("Auth header name looks like an API key. Enter a header name such as Authorization or api-key, and put the key in the API key field.");
+  if (Object.keys(customHeaders).some((name) => isSecretLikeHeaderName(name))) throw new Error("A custom header name looks like an API key.");
   const inject = parseObject(form.bodyInjectJson, "Body fields to inject");
   const strip = [...new Set(form.bodyStripText.split(/[\n,]/).map((key) => key.trim()).filter(Boolean))];
   return {

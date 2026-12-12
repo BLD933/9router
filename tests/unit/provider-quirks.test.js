@@ -110,4 +110,23 @@ describe("provider quirks validation", () => {
     expect(result.value.authHeader).toEqual({ header: "api-key", scheme: "raw" });
     expect(result.value.bodyOverrides.strip).toEqual(["temperature"]);
   });
+
+  it("rejects an API key mistakenly used as the auth header name", () => {
+    const pastedKey = "sk-" + "a".repeat(64);
+    const result = validateProviderQuirks({ authHeader: { header: pastedKey, scheme: "bearer" } });
+    expect(result.error).toMatch(/looks like an API key/);
+    expect(result.error).not.toContain(pastedKey);
+    expect(validateProviderQuirks({ authHeader: { header: "a".repeat(67), scheme: "raw" } }).error).toMatch(/looks like an API key/);
+    expect(validateProviderQuirks({ customHeaders: { [pastedKey]: "x" } }).error).toMatch(/looks like an API key/);
+  });
+
+  it("ignores a stored secret-like auth header and keeps default Authorization", async () => {
+    const executor = makeExecutor();
+    executor.buildHeaders = () => ({ Authorization: "Bearer node-secret" });
+    const pastedKey = "sk-" + "b".repeat(64);
+    await execute(executor, { credentials: { apiKey: "node-secret", providerSpecificData: { authHeader: { header: pastedKey, scheme: "bearer" } } } });
+    const headers = sentHeaders();
+    expect(headers.get("authorization")).toBe("Bearer node-secret");
+    expect([...headers.keys()].some((name) => name.toLowerCase().startsWith("sk-"))).toBe(false);
+  });
 });

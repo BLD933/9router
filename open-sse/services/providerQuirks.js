@@ -5,6 +5,20 @@ const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const MAX_HEADERS = 32;
 const MAX_HEADER_VALUE_LENGTH = 8192;
 const MAX_HEADER_BYTES = 8192;
+// An API key pasted into a header-NAME field (observed in the wild: a 67-char
+// sk-... key stored as authHeader.header) passes HEADER_NAME_RE yet makes the
+// executor emit a header literally named by the secret, so the upstream never
+// sees Authorization and answers 401. Real header names are short words;
+// reject credential-shaped names and length over 64 at validation, and ignore
+// them at apply time so already-stored bad rows fall back to default auth.
+const SECRET_LIKE_HEADER_PREFIXES = ["sk-", "sk_", "pk-", "pk_", "rk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "aiza", "akia", "xai-", "gsk_", "hf_", "r8_", "pplx-", "glpat-", "npm_", "dapi", "dup_"];
+
+export function isSecretLikeHeaderName(name) {
+  if (typeof name !== "string" || !name) return false;
+  if (name.length > 64) return true;
+  const lower = name.toLowerCase();
+  return SECRET_LIKE_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
 
 function cloneSafeJson(value, depth = 0) {
   if (depth > 32) throw new Error("bodyOverrides.inject is too deeply nested");
@@ -26,6 +40,7 @@ export function validateProviderQuirks(value) {
   if (value.authHeader !== undefined) {
     const auth = value.authHeader;
     if (!auth || typeof auth !== "object" || Array.isArray(auth) || Object.keys(auth).some((key) => key !== "header" && key !== "scheme") || typeof auth.header !== "string" || auth.header.length > 128 || !HEADER_NAME_RE.test(auth.header) || FORBIDDEN_HEADERS.has(auth.header.toLowerCase())) return { error: "Invalid authHeader" };
+    if (isSecretLikeHeaderName(auth.header)) return { error: "Invalid authHeader: header name looks like an API key. Use a header name such as Authorization or api-key, and put the key in the API key field." };
     if (auth.scheme !== "bearer" && auth.scheme !== "raw") return { error: "authHeader.scheme must be bearer or raw" };
     out.authHeader = { header: auth.header, scheme: auth.scheme };
   }
@@ -40,6 +55,7 @@ export function validateProviderQuirks(value) {
     for (const [name, val] of entries) {
       const lower = name.toLowerCase();
       if (name.length > 128 || !HEADER_NAME_RE.test(name) || FORBIDDEN_CUSTOM_HEADERS.has(lower) || seen.has(lower)) return { error: `Invalid custom header name: ${name}` };
+      if (isSecretLikeHeaderName(name)) return { error: "Invalid custom header name: header name looks like an API key" };
       if (typeof val !== "string" || /[\x00-\x08\x0a-\x1f\x7f]/.test(val) || val.length > MAX_HEADER_VALUE_LENGTH) return { error: `Invalid custom header value: ${name}` };
       seen.add(lower);
       bytes += new TextEncoder().encode(name + val).length;
@@ -90,13 +106,18 @@ export function applyHeaderQuirks(headers, credentials, typeQuirks, nodeQuirks) 
   const set = (name, value) => { remove(name); result[name] = value; };
   for (const [name, value] of Object.entries(typeQuirks?.headers || {})) set(name, value);
   const auth = nodeQuirks?.authHeader || typeQuirks?.authHeader;
-  if (auth) {
-    const token = credentials?.apiKey || credentials?.accessToken || "";
+  const token = credentials?.apiKey || credentials?.accessToken || "";
+  // Stored bad rows (key pasted as header name) must not clobber default auth;
+  // ignoring the quirk here repairs them at runtime without DB surgery.
+  if (auth && auth.header && !isSecretLikeHeaderName(auth.header) && !(token && auth.header === token)) {
     if (auth.header.toLowerCase() !== "authorization") remove("authorization");
     set(auth.header, auth.scheme === "bearer" ? `Bearer ${token}` : token);
   }
   for (const source of [typeQuirks?.customHeaders, nodeQuirks?.customHeaders]) {
-    for (const [name, value] of Object.entries(source || {})) set(name, value);
+    for (const [name, value] of Object.entries(source || {})) {
+      if (isSecretLikeHeaderName(name) || (token && name === token)) continue;
+      set(name, value);
+    }
   }
   return result;
 }

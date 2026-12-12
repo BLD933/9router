@@ -24,6 +24,9 @@ export default function ProviderQuirksFields({ value, onChange }) {
             placeholder="Authorization or api-key"
             className="rounded-md border border-border bg-background px-3 py-2 text-sm text-text-primary focus:border-primary focus:outline-none"
           />
+          
+          {"Header name only (e.g. Authorization, api-key) — never paste the API key here."}
+          
         </label>
         <Select
           label="Auth token scheme"
