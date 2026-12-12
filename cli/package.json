@@ -1,6 +1,9 @@
 {
-  "name": "9router",
-  "version": "0.5.123",
+  "name": "@bld933/9router",
+  "version": "0.5.124",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "9Router CLI - Start and manage 9Router server",
   "bin": {
     "9router": "./cli.js"
