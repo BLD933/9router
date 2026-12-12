@@ -3,6 +3,8 @@
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
 import { Badge, Button, Input, Modal, Select } from "@/shared/components";
+import ProviderQuirksFields from "./ProviderQuirksFields.js";
+import { EMPTY_PROVIDER_QUIRKS_FORM, parseProviderQuirksForm } from "./providerQuirksForm.js";
 
 const VARIANT_CONFIG = {
   openai: {
@@ -49,6 +51,8 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
   const [checkModelId, setCheckModelId] = useState("");
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
+  const [quirksForm, setQuirksForm] = useState(EMPTY_PROVIDER_QUIRKS_FORM);
+  const [quirksError, setQuirksError] = useState("");
 
   // openai: reset baseUrl when apiType changes; anthropic: reset checks when opened
   useEffect(() => {
@@ -65,6 +69,8 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
     if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
     setSubmitting(true);
     try {
+      const quirks = parseProviderQuirksForm(quirksForm);
+      setQuirksError("");
       const res = await fetch("/api/provider-nodes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -74,16 +80,20 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           ...(config.hasApiType ? { apiType: formData.apiType } : {}),
           baseUrl: formData.baseUrl,
           type: config.type,
+          ...quirks,
         }),
       });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to create provider node");
       if (res.ok) {
         onCreated(data.node);
+        setQuirksForm(EMPTY_PROVIDER_QUIRKS_FORM);
         setFormData(initialFormData());
         setCheckKey("");
         setValidationResult(null);
       }
     } catch (error) {
+      setQuirksError(error.message || "Invalid provider quirks");
       console.log(`Error creating ${config.errorLabel} node:`, error);
     } finally {
       setSubmitting(false);
@@ -165,6 +175,11 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           placeholder={config.defaultBaseUrl}
           hint={config.baseUrlHint}
         />
+        <ProviderQuirksFields
+          value={quirksForm}
+          onChange={(key, value) => setQuirksForm((current) => ({ ...current, [key]: value }))}
+        />
+        {quirksError && <p className="text-sm text-red-500">{quirksError}</p>}
         <Input
           label="API Key (for Check)"
           type="password"

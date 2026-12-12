@@ -77,6 +77,13 @@ const getPageInfo = (pathname) => {
       icon: "dns",
       breadcrumbs: [],
     };
+  if (pathname.includes("/analytics"))
+    return {
+      title: "Analytics",
+      description: "Request performance, routing, and cache analytics",
+      icon: "monitoring",
+      breadcrumbs: [],
+    };
   if (pathname.includes("/combos"))
     return {
       title: "Combos",

@@ -1,3 +1,5 @@
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
+
 // Check if running in Node.js environment (has fs module)
 const isNode = typeof process !== "undefined" && process.versions?.node && typeof window === "undefined";
 
@@ -115,14 +117,15 @@ function createNoOpLogger() {
  * @returns {Promise<object>} Promise that resolves to logger object with methods to log each stage
  */
 export async function createRequestLogger(sourceFormat, targetFormat, model) {
-  // Return no-op logger if logging is disabled
-  if (!LOGGING_ENABLED) {
+  // Replay payloads are never written to disk, including streams consumed after
+  // the handler returns. Returning a no-op logger also avoids creating a session.
+  if (isInspectorReplay() || !LOGGING_ENABLED) {
     return createNoOpLogger();
   }
-  
+
   // Wait for session to be created before returning logger
   const sessionPath = await createLogSession(sourceFormat, targetFormat, model);
-  
+
   return {
     get sessionPath() { return sessionPath; },
     
@@ -232,7 +235,7 @@ export async function createRequestLogger(sourceFormat, targetFormat, model) {
 export function logRequest() {}
 export function logResponse() {}
 export function logError(provider, { error, url, model, requestBody }) {
-  if (!fs || !LOGS_DIR) return;
+  if (isInspectorReplay()) return;
   
   try {
     if (!fs.existsSync(LOGS_DIR)) {

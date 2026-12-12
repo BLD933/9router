@@ -3,6 +3,8 @@
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
 import { Button, Badge, Input, Modal, Select } from "@/shared/components";
+import ProviderQuirksFields from "../components/ProviderQuirksFields.js";
+import { providerQuirksFormFrom, parseProviderQuirksForm } from "../components/providerQuirksForm.js";
 
 export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose, isAnthropic }) {
   const [formData, setFormData] = useState({
@@ -16,16 +18,18 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
   const [checkModelId, setCheckModelId] = useState("");
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
+  const [quirksForm, setQuirksForm] = useState(providerQuirksFormFrom());
+  const [quirksError, setQuirksError] = useState("");
 
   useEffect(() => {
-    if (node) {
-      setFormData({
-        name: node.name || "",
-        prefix: node.prefix || "",
-        apiType: node.apiType || "chat",
-        baseUrl: node.baseUrl || (isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"),
-      });
-    }
+    if (!node) return;
+    setFormData({
+      name: node.name || "",
+      prefix: node.prefix || "",
+      apiType: node.apiType || "chat",
+      baseUrl: node.baseUrl || (isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"),
+    });
+    setQuirksForm(providerQuirksFormFrom(node));
   }, [node, isAnthropic]);
 
   const apiTypeOptions = [
@@ -36,16 +40,18 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
   const handleSubmit = async () => {
     if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
     setSaving(true);
+    setQuirksError("");
     try {
       const payload = {
         name: formData.name,
         prefix: formData.prefix,
         baseUrl: formData.baseUrl,
+        ...parseProviderQuirksForm(quirksForm),
       };
-      if (!isAnthropic) {
-        payload.apiType = formData.apiType;
-      }
+      if (!isAnthropic) payload.apiType = formData.apiType;
       await onSave(payload);
+    } catch (error) {
+      setQuirksError(error.message || "Invalid provider quirks");
     } finally {
       setSaving(false);
     }
@@ -107,6 +113,11 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
           placeholder={isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"}
           hint={`Use the base URL (ending in /v1) for your ${isAnthropic ? "Anthropic" : "OpenAI"}-compatible API.`}
         />
+        <ProviderQuirksFields
+          value={quirksForm}
+          onChange={(key, value) => setQuirksForm((current) => ({ ...current, [key]: value }))}
+        />
+        {quirksError && <p className="text-sm text-red-500">{quirksError}</p>}
         <div className="flex gap-2">
           <Input
             label="API Key (for Check)"

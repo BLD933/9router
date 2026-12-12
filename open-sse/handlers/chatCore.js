@@ -10,6 +10,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
+import { observeResponseBody } from "../utils/attemptTelemetry.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -34,6 +35,7 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -62,8 +64,12 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onAttempt, signal, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
+  const replay = isInspectorReplay();
+  if (replay && (provider === "devin-cli" || provider === "cursor")) {
+    return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Agent executors are not supported for replay");
+  }
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
   const sessionSeed = (() => {
@@ -347,14 +353,55 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
+  let attempt = null;
+  let detachAttemptSignal = () => {};
+  const finishAttempt = (details) => {
+    detachAttemptSignal();
+    attempt?.finish?.(details);
+  };
+
   const streamController = createStreamController({
     onDisconnect: (reason) => {
       trackPendingRequest(model, provider, connectionId, false);
+      finishAttempt({ outcome: "cancelled", status: 499, errorSummary: String(reason || "Client disconnected") });
       if (onDisconnect) onDisconnect(reason);
     },
-    onError: () => trackPendingRequest(model, provider, connectionId, false),
+    onError: (error) => {
+      trackPendingRequest(model, provider, connectionId, false);
+      finishAttempt({ outcome: "error", status: 502, errorSummary: error?.message || "Stream failed" });
+    },
     log, provider, model, reqTag
   });
+  const upstreamSignal = signal ? AbortSignal.any([signal, streamController.signal]) : streamController.signal;
+  const executeAttempt = async () => {
+    upstreamSignal.throwIfAborted();
+    attempt = await onAttempt?.({ body: translatedBody });
+    if (attempt?.allowed === false) {
+      const error = new Error(`Rate limit (${attempt.reason || "budget"})`);
+      error.rateLimitDenied = true;
+      error.retryAfterMs = attempt.retryAfterMs || 1000;
+      throw error;
+    }
+    const onAbort = () => finishAttempt({
+      outcome: signal?.aborted ? "cancelled" : "error",
+      status: signal?.aborted ? 499 : 504,
+      errorSummary: signal?.aborted ? "Request aborted" : "Upstream aborted",
+    });
+    upstreamSignal.addEventListener("abort", onAbort, { once: true });
+    detachAttemptSignal = () => upstreamSignal.removeEventListener("abort", onAbort);
+    upstreamSignal.throwIfAborted();
+    const result = await executor.execute({
+      model, body: translatedBody, stream, credentials, providerSessionId: sessionSeed,
+      clientTool, signal: upstreamSignal, log, proxyOptions, providerOverrides,
+    });
+    await attempt?.headers?.(result.response);
+    result.response = observeResponseBody(result.response, {
+      onChunk: () => attempt?.firstByte?.(),
+      onError: (error) => finishAttempt({ outcome: signal?.aborted ? "cancelled" : "error", status: signal?.aborted ? 499 : 502, errorSummary: error.message }),
+      onCancel: (reason) => finishAttempt({ outcome: "cancelled", status: 499, errorSummary: String(reason || "Response cancelled") }),
+    });
+    return result;
+  };
 
   const proxyOptions = {
     connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
@@ -399,18 +446,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
   try {
-    const result = await executor.execute({
-      model,
-      body: translatedBody,
-      stream,
-      credentials,
-      providerSessionId: sessionSeed,
-      clientTool,
-      signal: streamController.signal,
-      log,
-      proxyOptions,
-      providerOverrides,
-    });
+    const result = await executeAttempt();
     providerResponse = result.response;
     providerUrl = result.url;
     providerHeaders = result.headers;
@@ -422,9 +458,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
+    if (error.rateLimitDenied) {
+      trackPendingRequest(model, provider, connectionId, false);
+      streamController.handleComplete();
+      return { ...createErrorResult(429, error.message, Date.now() + error.retryAfterMs, { "Retry-After": String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))) }), rateLimitDenied: true };
+    }
+    finishAttempt({ outcome: upstreamSignal.aborted ? "cancelled" : "error", status: upstreamSignal.aborted ? 499 : 502, errorSummary: error.message });
     trackPendingRequest(model, provider, connectionId, false, true);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
-    saveRequestDetail(buildRequestDetail({
+    if (!replay) saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
@@ -468,24 +510,20 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
           try { await onCredentialsRefreshed(newCredentials); } catch (e) { log?.warn?.("TOKEN", `onCredentialsRefreshed failed: ${e.message}`); }
         }
         try {
-          const retryResult = await executor.execute({
-            model,
-            body: translatedBody,
-            stream,
-            credentials,
-            providerSessionId: sessionSeed,
-            clientTool,
-            signal: streamController.signal,
-            log,
-            proxyOptions,
-            providerOverrides,
-          });
-          if (retryResult.response.ok) {
-            providerResponse = retryResult.response;
-            providerUrl = retryResult.url;
-            providerResponseFormat = retryResult.responseFormat || targetFormat;
-          }
-        } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
+          finishAttempt({ outcome: "error", status: providerResponse.status, errorSummary: `Upstream HTTP ${providerResponse.status}; refreshing credentials` });
+          await providerResponse.body?.cancel().catch(() => {});
+          const retryResult = await executeAttempt();
+          providerResponse = retryResult.response;
+          providerUrl = retryResult.url;
+          providerHeaders = retryResult.headers;
+          finalBody = retryResult.transformedBody;
+          providerResponseFormat = retryResult.responseFormat || targetFormat;
+        } catch (error) {
+          finishAttempt({ outcome: upstreamSignal.aborted ? "cancelled" : "error", status: error.rateLimitDenied ? 429 : upstreamSignal.aborted ? 499 : 502, errorSummary: error.message });
+          return error.rateLimitDenied
+            ? { ...createErrorResult(429, error.message, Date.now() + error.retryAfterMs, { "Retry-After": String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))) }), rateLimitDenied: true }
+            : createErrorResult(upstreamSignal.aborted ? 499 : 502, error.message);
+        }
       } else {
         log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
       }
@@ -498,8 +536,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (!providerResponse.ok) {
     trackPendingRequest(model, provider, connectionId, false, true);
     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
+    finishAttempt({ outcome: "error", status: statusCode, errorSummary: message });
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
-    saveRequestDetail(buildRequestDetail({
+    if (!replay) saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
@@ -519,29 +558,42 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
   }
 
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, onResponseUsage: (...args) => attempt?.usage?.(...args), pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
-  // Provider forced streaming but client wants JSON. The Responses wire always
-  // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
-  // non-stream OpenAI/native client behind a Responses upstream must also take
-  // this path — handleForcedSSEToJson returns null when the body is not SSE.
-  if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
-    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
-    if (result) { streamController.handleComplete(); return result; }
-  }
-
-  // True non-streaming response
-  if (!stream) {
-    const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
+  const completeResult = (result) => {
     streamController.handleComplete();
+    finishAttempt(result.success ? {} : { outcome: "error", status: result.status || result.response?.status || 502, errorSummary: result.error || "Invalid upstream response" });
     return result;
+  };
+  try {
+    // Forced-stream providers still collect usage before their JSON result completes.
+    if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
+      const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
+      if (result) return completeResult(result);
+    }
+    if (!stream) {
+      return completeResult(await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog }));
+    }
+    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+    const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
+    if (!result.success) return completeResult(result);
+    result.response = observeResponseBody(result.response, {
+      onDone: () => { streamController.handleComplete(); finishAttempt({}); },
+      onError: (error) => finishAttempt({ outcome: upstreamSignal.aborted ? "cancelled" : "error", status: upstreamSignal.aborted ? 499 : 502, errorSummary: error.message }),
+      onCancel: (reason) => {
+        finishAttempt(reason === "empty-generation" ? { outcome: "empty", status: 200 } : { outcome: "cancelled", status: 499, errorSummary: String(reason || "Response cancelled") });
+        streamController.handleDisconnect();
+      },
+    });
+    return result;
+  } catch (error) {
+    trackDone();
+    finishAttempt({ outcome: upstreamSignal.aborted ? "cancelled" : "error", status: upstreamSignal.aborted ? 499 : 502, errorSummary: error.message });
+    streamController.handleComplete();
+    return createErrorResult(upstreamSignal.aborted ? 499 : 502, error.message);
   }
-
-  // Streaming response
-  const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
-  return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
 }
 
 export function isTokenExpiringSoon(expiresAt, bufferMs = 5 * 60 * 1000) {

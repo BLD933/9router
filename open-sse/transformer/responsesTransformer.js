@@ -6,9 +6,11 @@
 
 import fs from "fs";
 import path from "path";
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
 
 // Create log directory for responses (Node.js only)
 export function createResponsesLogger(model, logsDir = null) {
+  if (isInspectorReplay()) return null;
   // Skip logging in worker environment (no fs)
   if (typeof fs.mkdirSync !== "function") {
     return null;

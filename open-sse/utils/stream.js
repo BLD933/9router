@@ -8,6 +8,8 @@ import { parseSSELine, hasValuableContent, fixInvalidId, formatSSE, ensureStream
 import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
+import { hasResponseContent } from "./attemptTelemetry.js";
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -45,6 +47,7 @@ const PENDING_COMPLETION_FLUSH_MS = 3000;
  * @param {string} options.apiKey - API key for usage tracking
  */
 export function createSSEStream(options = {}) {
+  const privateReplay = isInspectorReplay();
   const {
     mode = STREAM_MODE.TRANSLATE,
     targetFormat,
@@ -86,6 +89,13 @@ export function createSSEStream(options = {}) {
   let totalContentLength = 0;
   let accumulatedContent = "";
   let accumulatedThinking = "";
+  let responseHasContent = false;
+  let responseError = null;
+  const observeChunk = (parsed) => {
+    responseHasContent ||= hasResponseContent(parsed);
+    responseError ||= parsed.error || parsed.response?.error ||
+      (["response.failed", "response.incomplete"].includes(parsed.type) ? { message: parsed.type } : null);
+  };
   let ttftAt = null;
   let sseLineCount = 0;
   let sseEmittedCount = 0;
@@ -129,7 +139,9 @@ export function createSSEStream(options = {}) {
     if (onStreamComplete) {
       onStreamComplete({
         content: accumulatedContent,
-        thinking: accumulatedThinking
+        thinking: accumulatedThinking,
+        hasContent: responseHasContent,
+        error: responseError,
       }, finalUsage, ttftAt);
     }
   };
@@ -185,6 +197,7 @@ export function createSSEStream(options = {}) {
           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() !== "[DONE]") {
             try {
               let parsed = JSON.parse(trimmed.slice(5).trim());
+              observeChunk(parsed);
 
               const idFixed = fixInvalidId(parsed);
 
@@ -322,6 +335,7 @@ export function createSSEStream(options = {}) {
 
         const parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;
+        observeChunk(parsed);
 
         // Responses API same-format passthrough: preserve event framing + track terminal state
         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
@@ -583,7 +597,7 @@ export function createSSEStream(options = {}) {
 
         finalizeStream();
       } catch (error) {
-        console.log("Error in flush:", error);
+        if (!privateReplay) console.log("Error in flush:", error);
         finalizeStream();
       }
     }

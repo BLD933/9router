@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from "react";
 import PropTypes from "prop-types";
 import { Card, Badge } from "@/shared/components";
 import { useNotificationStore } from "@/store/notificationStore";
+import ProviderQuirksFields from "../components/ProviderQuirksFields.js";
+import { EMPTY_PROVIDER_QUIRKS_FORM, parseProviderQuirksForm, providerQuirksFormFrom } from "../components/providerQuirksForm.js";
 
 // Mirrors the server-side gate in /api/providers/[id]/overrides — client check is UX only
 const BLOCKED_HEADERS = ["host", "content-length", "content-type", "connection", "transfer-encoding", "authorization", "cookie"];
@@ -16,6 +18,8 @@ export default function CustomConfigCard({ providerId }) {
   const [builtin, setBuiltin] = useState({});
   const [hasOverride, setHasOverride] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [quirksForm, setQuirksForm] = useState(EMPTY_PROVIDER_QUIRKS_FORM);
+  const [hasQuirkOverride, setHasQuirkOverride] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -30,6 +34,8 @@ export default function CustomConfigCard({ providerId }) {
         setBuiltin(builtinHeaders);
         setRows(headerRows.length ? headerRows : [{ name: "", value: "" }]);
         setHasOverride(Object.keys(data.headers || {}).length > 0);
+        setQuirksForm(providerQuirksFormFrom(data));
+        setHasQuirkOverride(!!data.authHeader || Object.keys(data.customHeaders || {}).length > 0 || Object.keys(data.bodyOverrides || {}).length > 0);
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -40,8 +46,6 @@ export default function CustomConfigCard({ providerId }) {
   };
 
   const save = useCallback(async () => {
-    // Diff-on-save: only rows differing from the registry default become overrides,
-    // so a code-side registry bump still wins for everything the user left alone.
     const headers = {};
     for (const r of rows.filter((r) => r.name.trim())) {
       const name = r.name.trim();
@@ -53,11 +57,19 @@ export default function CustomConfigCard({ providerId }) {
         notify.error(`Header ${name} cannot be overridden`);
         return;
       }
-      if (name in headers) {
+      if (Object.keys(headers).some((existing) => existing.toLowerCase() === name.toLowerCase())) {
         notify.error(`Duplicate header name: ${name}`);
         return;
       }
       if (r.value !== builtin[name]) headers[name] = r.value;
+    }
+
+    let quirks;
+    try {
+      quirks = parseProviderQuirksForm(quirksForm);
+    } catch (error) {
+      notify.error(error.message);
+      return;
     }
 
     setSaving(true);
@@ -65,7 +77,7 @@ export default function CustomConfigCard({ providerId }) {
       const res = await fetch(`/api/providers/${providerId}/overrides`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ headers }),
+        body: JSON.stringify({ headers, ...quirks }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -73,18 +85,18 @@ export default function CustomConfigCard({ providerId }) {
         return;
       }
       setHasOverride(Object.keys(headers).length > 0);
-      notify.success("Custom headers saved");
+      setHasQuirkOverride(!!quirks.authHeader || Object.keys(quirks.customHeaders).length > 0 || !!quirks.bodyOverrides);
+      notify.success("Provider overrides saved");
     } finally {
       setSaving(false);
     }
-  }, [rows, builtin, providerId, notify]);
+  }, [rows, builtin, quirksForm, providerId, notify]);
 
   const resetToBuiltin = () => {
     setRows(Object.entries(builtin).map(([name, value]) => ({ name, value })));
+    setQuirksForm(EMPTY_PROVIDER_QUIRKS_FORM);
   };
 
-  // Only render when there is something to customize: registry headers or existing overrides
-  if (Object.keys(builtin).length === 0 && !hasOverride) return null;
 
   return (
     <Card padding="xs">
@@ -95,8 +107,8 @@ export default function CustomConfigCard({ providerId }) {
       >
         <div className="flex items-center gap-2">
           <span className="material-symbols-outlined text-primary text-[20px]">tune</span>
-          <span className="text-sm font-semibold">Custom Headers</span>
-          {hasOverride && (
+          <span className="text-sm font-semibold">Provider Headers &amp; Quirks</span>
+          {(hasOverride || hasQuirkOverride) && (
             <Badge variant="success" size="sm">Active</Badge>
           )}
         </div>
@@ -140,6 +152,12 @@ export default function CustomConfigCard({ providerId }) {
                 </div>
               );
             })}
+          </div>
+          <div className="my-4 border-t border-border pt-4">
+            <ProviderQuirksFields
+              value={quirksForm}
+              onChange={(key, value) => setQuirksForm((current) => ({ ...current, [key]: value }))}
+            />
           </div>
 
           <div className="mt-3 flex items-center justify-between gap-2">

@@ -50,6 +50,7 @@ import {
 import { createQoderSseCoalescer } from "../shared/qoder/sse.js";
 import { rewriteQoderMessageAttachments } from "../shared/qoder/attachments.js";
 import { resolveQoderContextTier, applyQoderContextTier } from "../shared/qoder/contextTier.js";
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
 
 /**
  * Hoist role:"system" messages out of the messages array (Qoder rejects
@@ -473,6 +474,7 @@ async function peekFirstQoderFrame(reader, decoder) {
  * 403 mapping for quota/account fallback.
  */
 async function wrapQoderSSE(response, model, log = null) {
+  const privateReplay = isInspectorReplay();
   if (!response.ok || !response.body) return response;
 
   const decoder = new TextDecoder();
@@ -524,10 +526,9 @@ async function wrapQoderSSE(response, model, log = null) {
       ? envelope.body
       : envelope.body != null ? JSON.stringify(envelope.body) : "";
     if (statusVal !== 200) {
-      // Always visible: error envelopes are rare and worth one stderr line at
-        // any log level (response bodies carry no credentials).
+      // Error envelopes can echo prompts or credentials. Replay never logs them.
       try {
-        console.error(`[QODER] error envelope status=${statusVal} statusType=${typeof envelope.statusCodeValue} bodyType=${typeof envelope.body} body=${truncate(inner, 300)}`);
+        if (!privateReplay) console.error(`[QODER] error envelope status=${statusVal} statusType=${typeof envelope.statusCodeValue} bodyType=${typeof envelope.body} body=${truncate(inner, 300)}`);
       } catch { /* logging must not break the stream */ }
       if (isBillingBlock(inner)) {
         // Billing/quota envelope at any stream position (peek only covers the

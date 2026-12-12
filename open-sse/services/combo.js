@@ -3,7 +3,7 @@
  */
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
-import { unavailableResponse } from "../utils/error.js";
+import { unavailableResponse, errorResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
@@ -349,6 +349,8 @@ export function isZeroContentResponse(data) {
  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
  * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
  * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
+ * @param {Function|null} [options.resolveRoutingOrder=null] - Async server policy: (models) => ordered model names
+ * @param {AbortSignal} [options.signal] - Caller cancellation
  * @returns {Promise<Response>}
  */
 export async function handleComboChat({
@@ -365,6 +367,8 @@ export async function handleComboChat({
   sessionSticky = true,
   confidenceThreshold = 0.8,
   resolveSmartChoice = null,
+  resolveRoutingOrder = null,
+  signal = null,
 }) {
   let rotatedModels = models;
   let activeStickyModel = null;
@@ -446,8 +450,18 @@ export async function handleComboChat({
         log.warn("COMBO", `smart-router error, fallback to order: [${models.join(", ")}]`, { error: err?.message || String(err) });
       }
     }
+  } else if (["fastest-ttft", "lowest-latency", "highest-success-rate", "rate-limit-aware"].includes(comboStrategy) && typeof resolveRoutingOrder === "function") {
+    try {
+      const order = await resolveRoutingOrder(models);
+      if (Array.isArray(order)) {
+        // Callbacks can only reorder configured members, never inject a target
+        // outside the combo's access-controlled candidate set.
+        rotatedModels = [...new Set([...order.filter((model) => models.includes(model)), ...models])];
+      }
+    } catch (error) {
+      log.warn("COMBO", "Metric routing unavailable, retaining configured order", { error: error?.message || String(error) });
+    }
   } else {
-    // Apply rotation strategy if enabled
     rotatedModels = getRotatedModels(models, comboName, comboStrategy, comboStickyLimit);
   }
 
@@ -469,6 +483,7 @@ export async function handleComboChat({
   let requestScopedResult = null;
 
   for (let i = 0; i < rotatedModels.length; i++) {
+    if (signal?.aborted) return errorResponse(499, "Request aborted");
     const modelStr = rotatedModels[i];
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
 
@@ -542,8 +557,9 @@ export async function handleComboChat({
         if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
           clearStickyComboSession(comboName, sessionId);
         }
-        // Drain/close the discarded stream in the background so its usage logging still runs.
-        peeked.response.body?.cancel?.().catch(() => {});
+        // Mark a deliberately discarded empty generation as empty, not a client
+        // cancellation, while closing its upstream pipeline without buffering.
+        peeked.response.body?.cancel?.("empty-generation").catch(() => {});
         lastError = `empty generation (${reasonLabel})`;
         if (!lastStatus) lastStatus = 502;
         continue;
@@ -748,10 +764,10 @@ const FUSION_DEFAULTS = {
   panelHardTimeoutMs: 90000, // absolute cap so one hung model can't stall forever
 };
 
-// Resolve a Response (or {__error}) within ms; the loser keeps running but is ignored.
-function withTimeout(promise, ms) {
+// Resolve within ms and abort the upstream work rather than abandoning it.
+function withTimeout(promise, ms, onTimeout) {
   return new Promise((resolve) => {
-    const t = setTimeout(() => resolve({ __timeout: true }), ms);
+    const t = setTimeout(() => { onTimeout?.(); resolve({ __timeout: true }); }, ms);
     Promise.resolve(promise)
       .then((v) => { clearTimeout(t); resolve(v); })
       .catch((e) => { clearTimeout(t); resolve({ __error: e }); });
@@ -817,7 +833,7 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs })
  * @param {Object} [options.tuning] - Override FUSION_DEFAULTS (minPanel, grace, timeout)
  * @returns {Promise<Response>}
  */
-export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning }) {
+export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, signal = null }) {
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
   if (panel.length === 0) {
     return new Response(
@@ -851,8 +867,17 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
 
   const t0 = Date.now();
-  const calls = panel.map((m) => withTimeout(handleSingleModel(panelBody, m, true), cfg.panelHardTimeoutMs));
+  const controllers = panel.map(() => new AbortController());
+  const calls = panel.map((m, index) => {
+    const controller = controllers[index];
+    const panelSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    return withTimeout(handleSingleModel(panelBody, m, true, panelSignal), cfg.panelHardTimeoutMs, () => controller.abort("Fusion panel timed out"));
+  });
   const settled = await collectPanel(calls, { ...cfg, minPanel });
+  for (let index = 0; index < panel.length; index++) {
+    if (!settled[index] || settled[index].__timeout) controllers[index].abort("Fusion panel straggler discarded");
+  }
+  if (signal?.aborted) return errorResponse(499, "Request aborted");
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
   // 2. Collect successful answers.

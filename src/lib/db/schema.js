@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -155,6 +155,96 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_rd_model ON requestDetails(model)",
       "CREATE INDEX IF NOT EXISTS idx_rd_conn ON requestDetails(connectionId)",
     ],
+  },
+  responseCache: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      key: "TEXT UNIQUE NOT NULL",
+      provider: "TEXT",
+      model: "TEXT",
+      cachedAt: "TEXT NOT NULL",
+      ttlMs: "INTEGER DEFAULT 300000",
+      responseHeaders: "TEXT",
+      bodyHash: "TEXT",
+      bodyJson: "TEXT NOT NULL DEFAULT ''",
+      status: "INTEGER NOT NULL DEFAULT 200",
+      expiresAtMs: "INTEGER NOT NULL DEFAULT 0",
+      hitCount: "INTEGER NOT NULL DEFAULT 0",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_rc_key ON responseCache(key)",
+      "CREATE INDEX IF NOT EXISTS idx_rc_cachedAt ON responseCache(cachedAt)",
+      "CREATE INDEX IF NOT EXISTS idx_rc_expiry ON responseCache(expiresAtMs)",
+    ],
+  },
+  requestAttempts: {
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      requestId: "TEXT NOT NULL",
+      timestamp: "TEXT NOT NULL",
+      ordinal: "INTEGER NOT NULL",
+      provider: "TEXT NOT NULL",
+      model: "TEXT NOT NULL",
+      connectionId: "TEXT NOT NULL DEFAULT ''",
+      outcome: "TEXT NOT NULL",
+      status: "INTEGER NOT NULL DEFAULT 200",
+      kind: "TEXT NOT NULL DEFAULT 'chat'",
+      ttftMs: "REAL",
+      durationMs: "REAL NOT NULL",
+      promptTokens: "INTEGER NOT NULL DEFAULT 0",
+      completionTokens: "INTEGER NOT NULL DEFAULT 0",
+      errorSummary: "TEXT",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_ra_ts ON requestAttempts(timestamp DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_ra_model ON requestAttempts(provider, model, timestamp DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_ra_request ON requestAttempts(requestId, ordinal)",
+    ],
+  },
+  requestHourly: {
+    columns: {
+      hour: "TEXT NOT NULL",
+      provider: "TEXT NOT NULL",
+      model: "TEXT NOT NULL",
+      totalRequests: "INTEGER NOT NULL DEFAULT 0",
+      successCount: "INTEGER NOT NULL DEFAULT 0",
+      errorCount: "INTEGER NOT NULL DEFAULT 0",
+      cacheHitCount: "INTEGER NOT NULL DEFAULT 0",
+      promptTokens: "INTEGER NOT NULL DEFAULT 0",
+      completionTokens: "INTEGER NOT NULL DEFAULT 0",
+      sumLatencyMs: "REAL NOT NULL DEFAULT 0",
+      sumTtftMs: "REAL NOT NULL DEFAULT 0",
+      ttftCount: "INTEGER NOT NULL DEFAULT 0",
+    },
+    primaryKey: "PRIMARY KEY (hour, provider, model)",
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_rh_hour ON requestHourly(hour DESC)"],
+  },
+  rateLimitUsage: {
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      provider: "TEXT NOT NULL",
+      model: "TEXT NOT NULL",
+      connectionId: "TEXT NOT NULL",
+      kind: "TEXT NOT NULL",
+      tokens: "INTEGER NOT NULL DEFAULT 0",
+      createdAtMs: "INTEGER NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_rlu_scope ON rateLimitUsage(provider, model, connectionId, createdAtMs)",
+      "CREATE INDEX IF NOT EXISTS idx_rlu_time ON rateLimitUsage(createdAtMs)",
+    ],
+  },
+  rateLimitCooldowns: {
+    columns: {
+      provider: "TEXT NOT NULL",
+      model: "TEXT NOT NULL",
+      connectionId: "TEXT NOT NULL",
+      expiresAtMs: "INTEGER NOT NULL",
+      source: "TEXT NOT NULL DEFAULT 'upstream'",
+      setAtMs: "INTEGER NOT NULL",
+    },
+    primaryKey: "PRIMARY KEY (provider, model, connectionId)",
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_rlc_expiry ON rateLimitCooldowns(expiresAtMs)"],
   },
 };
 

@@ -1,4 +1,5 @@
 import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
 
 const sessionStartStore = new Map();
 const MAX_SESSION_STARTS = 5000;
@@ -73,7 +74,8 @@ export function applyKiroSessionReplay({
   currentMessage,
 } = {}) {
   const key = sessionKey(connectionId, conversationId);
-  const existing = conversationId ? sessionStartStore.get(key) : null;
+  const privateReplay = isInspectorReplay();
+  const existing = !privateReplay && conversationId ? sessionStartStore.get(key) : null;
   const baseHistory = clone(history) || [];
   const baseCurrent = clone(currentMessage) || { userInputMessage: { content: "" } };
 
@@ -116,7 +118,7 @@ export function applyKiroSessionReplay({
     nextCurrent = clone(sessionStart);
   }
 
-  if (conversationId) {
+  if (!privateReplay && conversationId) {
     rememberSessionStart(key, {
       sessionStart: clone(sessionStart),
       modelId,

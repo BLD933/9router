@@ -1,5 +1,14 @@
 import { NextResponse } from "next/server";
 import { deleteProviderConnectionsByProvider, deleteProviderNode, getProviderConnections, getProviderNodeById, updateProviderConnection, updateProviderNode } from "@/models";
+import { validateProviderQuirks } from "open-sse/services/providerQuirks.js";
+
+function readNodeQuirks(body) {
+  const candidate = {};
+  for (const key of ["authHeader", "customHeaders", "bodyOverrides"]) {
+    if (body[key] !== undefined && body[key] !== null) candidate[key] = body[key];
+  }
+  return validateProviderQuirks(candidate);
+}
 
 // PUT /api/provider-nodes/[id] - Update provider node
 export async function PUT(request, { params }) {
@@ -7,6 +16,8 @@ export async function PUT(request, { params }) {
     const { id } = await params;
     const body = await request.json();
     const { name, prefix, apiType, baseUrl } = body;
+    const quirks = readNodeQuirks(body);
+    if (quirks.error) return NextResponse.json({ error: quirks.error }, { status: 400 });
     const node = await getProviderNodeById(id);
 
     if (!node) {
@@ -53,6 +64,9 @@ export async function PUT(request, { params }) {
       prefix: prefix.trim(),
       baseUrl: sanitizedBaseUrl,
     };
+    for (const key of ["authHeader", "customHeaders", "bodyOverrides"]) {
+      if (body[key] !== undefined) updates[key] = body[key] === null ? null : quirks.value[key];
+    }
 
     if (node.type === "openai-compatible") {
       updates.apiType = apiType;
@@ -69,6 +83,9 @@ export async function PUT(request, { params }) {
           apiType: node.type === "openai-compatible" ? apiType : undefined,
           baseUrl: sanitizedBaseUrl,
           nodeName: updated.name,
+          authHeader: updated.authHeader ?? undefined,
+          customHeaders: updated.customHeaders ?? undefined,
+          bodyOverrides: updated.bodyOverrides ?? undefined,
         }
       })
     )));

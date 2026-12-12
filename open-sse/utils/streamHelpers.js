@@ -2,6 +2,7 @@ import { FORMATS } from "../translator/formats.js";
 import { fallbackToolCallId } from "../translator/concerns/toolCall.js";
 import { buildErrorBody } from "./error.js";
 import { SSE_DONE } from "./sseConstants.js";
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
 
 const sharedEncoder = new TextEncoder();
 
@@ -31,7 +32,7 @@ export function parseSSELine(line, format = null) {
   try {
     return JSON.parse(data);
   } catch (error) {
-    if (data.length > 0 && data.length < 1000) {
+    if (!isInspectorReplay() && data.length > 0 && data.length < 1000) {
       console.log(`[WARN] Failed to parse SSE line (${data.length} chars): ${data.substring(0, 100)}...`);
     }
     return null;

@@ -52,6 +52,10 @@ const STRATEGY_OPTIONS = [
   { value: "round-robin", label: "Round Robin — rotate" },
   { value: "smart", label: "Smart Router — System One" },
   { value: "fusion", label: "Fusion — panel + judge" },
+  { value: "fastest-ttft", label: "Fastest TTFT" },
+  { value: "lowest-latency", label: "Lowest latency" },
+  { value: "highest-success-rate", label: "Highest success rate" },
+  { value: "rate-limit-aware", label: "Rate-limit aware" }
 ];
 
 function getPolicyBadgeLabel(strategy = {}) {

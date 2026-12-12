@@ -1,3 +1,5 @@
+import { isInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
+
 // Logger utility for cloud
 
 const LOG_LEVELS = {
@@ -34,12 +36,13 @@ export function tagForSession(seed) {
 
 // Print one correlated line: [time] tag symbol message
 export function line(tag, symbol, message) {
-  if (LEVEL > LOG_LEVELS.INFO) return;
+  if (isInspectorReplay() || LEVEL > LOG_LEVELS.INFO) return;
   console.log(`[${formatTime()}] ${tag} ${symbol} ${message}`);
 }
 
 // Like line() but always printed regardless of LOG_LEVEL (errors must never be hidden)
 export function errorLine(tag, symbol, message) {
+  if (isInspectorReplay()) return;
   console.log(`[${formatTime()}] ${tag} ${symbol} ${message}`);
 }
 
@@ -67,6 +70,7 @@ function formatData(data) {
 }
 
 export function debug(tag, message, data) {
+  if (isInspectorReplay()) return;
   if (LEVEL <= LOG_LEVELS.DEBUG) {
     const dataStr = data ? ` ${formatData(data)}` : "";
     console.log(`[${formatTime()}] 🔍 [${tag}] ${message}${dataStr}`);
@@ -74,6 +78,7 @@ export function debug(tag, message, data) {
 }
 
 export function info(tag, message, data) {
+  if (isInspectorReplay()) return;
   if (LEVEL <= LOG_LEVELS.INFO) {
     const dataStr = data ? ` ${formatData(data)}` : "";
     console.log(`[${formatTime()}] ℹ️  [${tag}] ${message}${dataStr}`);
@@ -81,6 +86,7 @@ export function info(tag, message, data) {
 }
 
 export function warn(tag, message, data) {
+  if (isInspectorReplay()) return;
   if (LEVEL <= LOG_LEVELS.WARN) {
     const dataStr = data ? ` ${formatData(data)}` : "";
     console.warn(`[${formatTime()}] ⚠️  [${tag}] ${message}${dataStr}`);
@@ -88,6 +94,7 @@ export function warn(tag, message, data) {
 }
 
 export function error(tag, message, data) {
+  if (isInspectorReplay()) return;
   if (LEVEL <= LOG_LEVELS.ERROR) {
     const dataStr = data ? ` ${formatData(data)}` : "";
     console.log(`[${formatTime()}] ❌ [${tag}] ${message}${dataStr}`);
@@ -95,17 +102,20 @@ export function error(tag, message, data) {
 }
 
 export function request(method, path, extra) {
+  if (isInspectorReplay()) return;
   const dataStr = extra ? ` ${formatData(extra)}` : "";
   console.log(`\x1b[36m[${formatTime()}] 📥 ${method} ${path}${dataStr}\x1b[0m`);
 }
 
 export function response(status, duration, extra) {
+  if (isInspectorReplay()) return;
   const icon = status < 400 ? "📤" : "💥";
   const dataStr = extra ? ` ${formatData(extra)}` : "";
   console.log(`[${formatTime()}] ${icon} ${status} (${duration}ms)${dataStr}`);
 }
 
 export function stream(event, data) {
+  if (isInspectorReplay()) return;
   const dataStr = data ? ` ${formatData(data)}` : "";
   console.log(`[${formatTime()}] 🌊 [STREAM] ${event}${dataStr}`);
 }

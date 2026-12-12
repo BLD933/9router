@@ -8,9 +8,11 @@ import {
   isValidApiKey,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
-import { getSettings } from "@/lib/localDb";
+import { getSettings, getProviderNodeById } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
+import { METRIC_STRATEGIES, resolveRoutingOrder } from "@/lib/services/routingOrder.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
+import { filterApprovedAutoCandidates, isTextOnlyAutoRequest, listAutoRoutingCandidates, resolveAutoRoutingOrder } from "@/lib/services/autoRouting.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
@@ -26,14 +28,12 @@ import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
-import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { getKeyAccessContext, enforceKeyAccess, enforceKeyAccessResolved, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { createRequestTelemetry, createAttemptObserver } from "@/lib/services/routingTelemetry.js";
+import { lookupResponseCache, createCachedResponse, setResponseCacheHeader, storeResponseCache } from "@/lib/services/responseCache.js";
+import { isInspectorReplay, withInspectorReplay } from "@/lib/services/inspectorReplayContext.js";
 
-/**
- * Handle chat completion request
- * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
- * Format detection and translation handled by translator
- */
 export async function handleChat(request, clientRawRequest = null) {
   let body;
   try {
@@ -75,7 +75,7 @@ export async function handleChat(request, clientRawRequest = null) {
 
   // Enforce API key if enabled in settings
   const settings = await getSettings();
-  if (settings.requireApiKey) {
+  if (!isInspectorReplay() && settings.requireApiKey) {
     if (!apiKey) {
       log.warn("AUTH", "Missing API key (requireApiKey=true)");
       return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
@@ -92,22 +92,86 @@ export async function handleChat(request, clientRawRequest = null) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   }
 
-  // Per-key access control: a restricted key may call only its listed combos and
-  // models. Checked once on the requested target, before bypass, combo expansion
-  // and any credential lookup; an allowed combo grants the members it routes to.
   const keyAccess = await getKeyAccessContext(request);
-  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
-  if (keyAccessDenied) return keyAccessDenied;
+  const isAutoModel = modelStr === "auto" || modelStr === "auto:fast" || modelStr === "auto:reliable";
+  if (!isAutoModel) {
+    const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
+    if (keyAccessDenied) return keyAccessDenied;
+  }
+
+  // Auth and key access are complete before cache lookup. Scope keys to both the
+  // endpoint and hashed caller identity; never persist raw credentials.
+  const requestTelemetry = createRequestTelemetry();
+  const cacheState = await lookupResponseCache({
+    body,
+    enabled: !isInspectorReplay() && !isAutoModel && settings.responseCacheEnabled === true,
+    // An auto cache hit could outlive candidate approval or key permissions.
+    header: isInspectorReplay() || isAutoModel ? "false" : request.headers.get("x-9r-cache"),
+    endpoint: clientRawRequest?.endpoint || new URL(request.url).pathname,
+    apiKey,
+    authorization: request.headers.get("authorization"),
+  });
+  const finishResponse = async (response) => {
+    const marked = setResponseCacheHeader(response, cacheState.status === "miss" ? "miss" : cacheState.status);
+    if (!isInspectorReplay() && cacheState.status === "miss") {
+      const ttlMs = Number(settings.responseCacheTtlSec ?? 300) * 1000;
+      const latest = requestTelemetry.attempts.findLast((attempt) => attempt.outcome === "success");
+      await storeResponseCache({ key: cacheState.key, response: marked, provider: latest?.provider || "", model: latest?.model || modelStr, ttlMs });
+    }
+    return marked;
+  };
+  if (cacheState.cached) {
+    requestTelemetry.record({ provider: cacheState.cached.provider || "cache", model: cacheState.cached.model || modelStr, outcome: "cache_hit", kind: "cache", status: cacheState.cached.status || 200, durationMs: 0 });
+    return createCachedResponse(cacheState.cached);
+  }
 
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
-  const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
-  if (bypassResponse) return bypassResponse.response || bypassResponse;
+  const bypassResponse = !isAutoModel && handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
+  if (bypassResponse) return finishResponse(bypassResponse.response || bypassResponse);
+
+  const runtimeContext = { telemetry: requestTelemetry, signal: request.signal, comboPath: [] };
+  if (isAutoModel) {
+    if (!settings.autoRoutingEnabled) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Auto routing is disabled");
+    if (!isTextOnlyAutoRequest(body)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Auto routing supports text-only requests without tools");
+
+    const approved = filterApprovedAutoCandidates(
+      await listAutoRoutingCandidates(),
+      settings.autoRoutingEligible,
+    ).sort((a, b) => settings.autoRoutingEligible[a.id] - settings.autoRoutingEligible[b.id] || a.id.localeCompare(b.id));
+    const allowed = [];
+    for (const candidate of approved) {
+      const info = await getModelInfo(candidate.id);
+      if (info?.provider && !await enforceKeyAccessResolved(keyAccess, modelStr, info.provider, info.model)) allowed.push(candidate);
+    }
+    if (!allowed.length) return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "No eligible free auto-routing endpoints are available for this request. Approve active free endpoints and check API-key model access.");
+    runtimeContext.comboPath = [modelStr];
+    runtimeContext.autoRouting = true;
+
+    const forcedStrategy = modelStr === "auto:fast" ? "fastest" : modelStr === "auto:reliable" ? "reliable" : settings.autoRoutingStrategy || "balanced";
+    const candidates = await resolveAutoRoutingOrder({
+      models: allowed.map((candidate) => candidate.id),
+      strategy: forcedStrategy,
+      budgets: settings.rateLimitBudgets || {},
+    });
+    if (!candidates.length) return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "No eligible free auto-routing endpoints currently have available quota");
+    log.info("CHAT", `Auto routing (${forcedStrategy}): ${candidates.join(", ")}`);
+    let response;
+    for (const candidate of candidates) {
+      if (runtimeContext.signal?.aborted) return errorResponse(499, "Request aborted");
+      response = await handleSingleModelChat(body, candidate, clientRawRequest, request, apiKey, null, runtimeContext);
+      // Return successful streams untouched; never switch after handing bytes to the client.
+      if (response.status !== 429 && response.status !== 408 && response.status < 500) return finishResponse(response);
+      if (candidate !== candidates[candidates.length - 1]) await response.body?.cancel();
+    }
+    return finishResponse(response);
+  }
 
   const requiredCapabilities = detectRequiredCapabilities(body);
 
   // Check if model is a combo (has multiple models with fallback)
   const comboModels = await getComboModels(modelStr);
+  if (comboModels) runtimeContext.comboPath = [modelStr];
   if (comboModels) {
     // Check for combo-specific strategy first, fallback to global
     const comboStrategies = settings.comboStrategies || {};
@@ -118,51 +182,51 @@ export async function handleChat(request, clientRawRequest = null) {
 
     if (comboStrategy === "fusion") {
       log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
-      return handleFusionChat({
+      return finishResponse(await handleFusionChat({
         body,
         models: comboModels,
-        handleSingleModel: (b, m, isPanel) => {
+        handleSingleModel: (b, m, isPanel, panelSignal) => {
           let cleanRawReq = clientRawRequest;
           if (isPanel && clientRawRequest) {
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
             cleanRawReq = { ...clientRawRequest, body: cleanBody };
           }
-          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, panelSignal ? { ...runtimeContext, signal: panelSignal } : runtimeContext);
         },
         log,
         comboName: modelStr,
         judgeModel: comboStrategies[modelStr]?.judgeModel,
         tuning: comboStrategies[modelStr]?.fusionTuning,
-      });
+        signal: runtimeContext.signal,
+      }));
     }
 
     const comboStickyLimit = settings.comboStickyRoundRobinLimit;
     const comboCfg = comboStrategies[modelStr] || {};
     log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
-    return handleComboChat({
+    return finishResponse(await handleComboChat({
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, runtimeContext),
         adapterAdded
       ),
       log,
       comboName: modelStr,
       comboStrategy,
       comboStickyLimit,
+      signal: runtimeContext.signal,
       sessionId,
       smartPolicy: comboCfg.smartPolicy || "smart",
       sessionSticky: comboCfg.sessionSticky !== false,
       confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
       resolveSmartChoice: comboStrategy === "smart"
-        ? (b, m) => resolveSmartChoice({
-            body: b,
-            models: m,
-            routerModel: comboCfg.routerModel,
-            log,
-          })
+        ? (b, m) => resolveSmartChoice({ body: b, models: m, routerModel: comboCfg.routerModel, log })
         : null,
-    });
+      resolveRoutingOrder: METRIC_STRATEGIES.has(comboStrategy)
+        ? (models) => resolveRoutingOrder({ models, strategy: comboStrategy, budgets: settings.rateLimitBudgets || {} })
+        : null,
+    }));
   }
 
   // Single model request — may still switch to a capacity-adapter model if the
@@ -171,32 +235,91 @@ export async function handleChat(request, clientRawRequest = null) {
   if (soloAugmented.length > 1) {
     const adapterAdded = soloAugmented.filter((m) => m !== modelStr);
     log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${modelStr}" → trying ${soloAugmented.join(", ")}`);
-    return handleComboChat({
+    return finishResponse(await handleComboChat({
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, runtimeContext),
         adapterAdded
       ),
       log,
       comboName: modelStr,
+      signal: runtimeContext.signal,
       comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
-    });
+    }));
   }
 
-  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+  return finishResponse(await handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null, runtimeContext));
+}
+
+function replayErrorCategory(status) {
+  if (status === 499 || status === 408) return "timeout";
+  if (status === 401 || status === 403) return "authorization";
+  if (status === 404) return "not_found";
+  if (status === 409) return "conflict";
+  if (status === 429) return "rate_limited";
+  if (status >= 500) return "upstream_error";
+  return "invalid_request";
+}
+
+function replayErrorResponse(status = 502) {
+  const safeStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
+  return new Response(JSON.stringify({ error: { message: replayErrorCategory(safeStatus), type: "inspector_replay_error" } }), {
+    status: safeStatus,
+    headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+  });
+}
+
+/**
+ * Authenticated dashboard replay entry point. The route performs strict JWT
+ * validation; this wrapper supplies an internal privacy scope rather than a
+ * caller-controlled header/body marker and then delegates to normal routing.
+ */
+export async function handleInspectorReplay(request) {
+  try {
+    const source = await request.json();
+    const body = source && typeof source === "object" ? { ...source } : {};
+    // Keep function definitions/history intact; the inspector validator rejects
+    // hosted tools, and unsafe autonomous executors are blocked after resolution.
+    body.stream = false;
+    const sourceUrl = new URL(request.url);
+    const replayRequest = new Request(new URL(sourceUrl.pathname, "http://localhost"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "x-9r-cache": "false",
+      },
+      body: JSON.stringify(body),
+      signal: request.signal,
+    });
+    return await withInspectorReplay(async () => {
+      const response = await handleChat(replayRequest);
+      // Drain inside the trusted scope as well: delayed response callbacks must
+      // not create captures after the routing handler has already returned.
+      const responseBody = await response.text();
+      if (!response.ok) return replayErrorResponse(response.status);
+      return new Response(responseBody, { status: response.status, headers: response.headers });
+    });
+  } catch {
+    return replayErrorResponse(502);
+  }
 }
 
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, runtimeContext = null) {
+  runtimeContext ||= { telemetry: createRequestTelemetry(), signal: request?.signal, comboPath: [] };
+  if (runtimeContext.signal?.aborted) return errorResponse(499, "Request aborted");
+  if (runtimeContext.comboPath?.includes(modelStr)) return errorResponse(400, "Recursive combo configuration");
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
   if (!modelInfo.provider) {
     const comboModels = await getComboModels(modelStr);
     if (comboModels) {
+      runtimeContext = { ...runtimeContext, comboPath: [...(runtimeContext.comboPath || []), modelStr] };
       const chatSettings = await getSettings();
       // Check for combo-specific strategy first, fallback to global
       const comboStrategies = chatSettings.comboStrategies || {};
@@ -214,18 +337,19 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         return handleFusionChat({
           body,
           models: comboModels,
-          handleSingleModel: (b, m, isPanel) => {
+          handleSingleModel: (b, m, isPanel, panelSignal) => {
             let cleanRawReq = clientRawRequest;
             if (isPanel && clientRawRequest) {
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
               cleanRawReq = { ...clientRawRequest, body: cleanBody };
             }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, panelSignal ? { ...runtimeContext, signal: panelSignal } : runtimeContext);
           },
           log,
           comboName: modelStr,
           judgeModel: comboStrategies[modelStr]?.judgeModel,
           tuning: comboStrategies[modelStr]?.fusionTuning,
+          signal: runtimeContext.signal,
         });
       }
 
@@ -238,7 +362,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, runtimeContext),
           adapterAdded
         ),
         log,
@@ -246,6 +370,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         comboStrategy,
         comboStickyLimit,
         sessionId: nestedSessionId,
+        signal: runtimeContext.signal,
         smartPolicy: comboCfg.smartPolicy || "smart",
         sessionSticky: comboCfg.sessionSticky !== false,
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
@@ -257,6 +382,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               log,
             })
           : null,
+        resolveRoutingOrder: METRIC_STRATEGIES.has(comboStrategy)
+          ? (models) => resolveRoutingOrder({ models, strategy: comboStrategy, budgets: chatSettings.rateLimitBudgets || {} })
+          : null,
       });
     }
     log.warn("CHAT", "Invalid model format", { model: modelStr });
@@ -264,6 +392,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   }
 
   const { provider, model } = modelInfo;
+  if (isInspectorReplay() && (provider === "devin-cli" || provider === "cursor")) {
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Agent executors are not supported for replay");
+  }
+  const providerNode = await getProviderNodeById(provider);
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
@@ -277,7 +409,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastHeaders = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    if (runtimeContext.signal?.aborted) return errorResponse(499, "Request aborted");
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, preferredConnectionId: runtimeContext.connectionId });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -294,6 +427,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       log.warn("CHAT", "No more accounts available", { provider });
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
+    const selectedId = credentials.connectionId || credentials.id || "";
+    if (runtimeContext.connectionId && selectedId !== runtimeContext.connectionId) {
+      return errorResponse(503, "Requested connection is unavailable for this model");
+    }
+    if (excludeConnectionIds.has(selectedId)) return errorResponse(lastStatus || 429, lastError || "All accounts unavailable", lastHeaders);
+    // Legacy connections may predate node-level quirks. Copy ONLY quirk fields;
+    // connection proxy/OAuth metadata must not be overwritten by node data.
+    if (providerNode) {
+      const nodeQuirks = providerNode.providerSpecificData || {};
+      const quirks = Object.fromEntries(["authHeader", "customHeaders", "bodyOverrides"].filter((key) => nodeQuirks[key] !== undefined || providerNode[key] !== undefined).map((key) => [key, nodeQuirks[key] ?? providerNode[key]]));
+      credentials.providerSpecificData = { ...(credentials.providerSpecificData || {}), ...quirks };
+    }
 
     // Account selection shown in the unified "▶" line (acc:...)
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
@@ -308,8 +453,26 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     }
 
-    // Use shared chatCore
     const chatSettings = await getSettings();
+    const typeOverrides = (chatSettings.providerOverrides || {})[providerNode?.type] || {};
+    const idOverrides = (chatSettings.providerOverrides || {})[provider] || {};
+    const providerOverrides = {
+      ...typeOverrides, ...idOverrides,
+      headers: { ...(typeOverrides.headers || {}), ...(idOverrides.headers || {}) },
+      customHeaders: { ...(typeOverrides.customHeaders || {}), ...(idOverrides.customHeaders || {}) },
+      bodyOverrides: {
+        ...(typeOverrides.bodyOverrides || {}), ...(idOverrides.bodyOverrides || {}),
+        inject: { ...(typeOverrides.bodyOverrides?.inject || {}), ...(idOverrides.bodyOverrides?.inject || {}) },
+      },
+    };
+    const attemptObserver = createAttemptObserver({
+      telemetry: runtimeContext.telemetry, provider, model,
+      connectionId: credentials.connectionId || credentials.id || "",
+      budgets: chatSettings.rateLimitBudgets || {}, body,
+      signal: runtimeContext.signal,
+    });
+
+    // Use shared chatCore
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
@@ -338,10 +501,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,
       // Lazily warms the in-process module on first use; null when not installed (fail-open)
       pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
-      onPxpipeEvent: appendPxpipeEvent,
+      onPxpipeEvent: isInspectorReplay() ? null : appendPxpipeEvent,
       providerThinking,
       // Per-provider user overrides (custom headers / connect timeout) from settings
-      providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
+      providerOverrides,
       // Detect source format by endpoint + body
       sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
       onCredentialsRefreshed: async (newCreds) => {
@@ -355,11 +518,22 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         await clearAccountError(credentials.connectionId, credentials, model);
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
-      }
+      },
+      onAttempt: attemptObserver,
+      signal: runtimeContext.signal,
     });
-
+    if (runtimeContext.connectionId) return result.response;
+    if (result.rateLimitDenied) {
+      const selectedId = credentials.connectionId || credentials.id || "";
+      if (excludeConnectionIds.has(selectedId)) return result.response;
+      excludeConnectionIds.add(selectedId);
+      lastError = result.error;
+      lastStatus = 429;
+      lastHeaders = result.response?.headers;
+      continue;
+    }
     if (result.success) return result.response;
-
+    if (runtimeContext.autoRouting && result.status !== 429 && result.status !== 408 && result.status < 500) return result.response;
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
     let resetsAtMs = result.resetsAtMs;
@@ -388,4 +562,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     return result.response;
   }
+}
+
+/** Internal credential-routed entry point; never exposed as an unauthenticated HTTP path. */
+export async function dispatchProviderChat({ provider, model, body, connectionId, signal, telemetry }) {
+  return handleSingleModelChat(body, `${provider}/${model}`, { endpoint: "/internal/provider-probe", body, headers: {} }, null, null, null, {
+    telemetry: telemetry || createRequestTelemetry({ kind: "probe" }), connectionId, signal, comboPath: [],
+  });
 }

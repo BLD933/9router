@@ -661,6 +661,30 @@ Seamless translation between formats:
 - Name your combos for easy access
 - Share combos across devices with Cloud Sync
 
+### Routing Analytics and Controls
+
+- Open **Analytics** in the dashboard for logical request counts, upstream attempt counts, success/cache-hit rates, TTFT, decoding throughput, hourly attempts/errors, model latency percentiles, and ordered fallback traces. Filter the last 24 hours, 7 days, or 30 days by provider/model. Probe traffic informs routing but is excluded from user-traffic KPIs.
+- Combos also support `fastest-ttft`, `lowest-latency`, `highest-success-rate`, and `rate-limit-aware`. Historical strategies use recent measurements while giving unmeasured models exploration opportunities. Capability matching still takes precedence; existing fallback, round-robin, smart, and fusion behavior remains available.
+- Configure sliding **RPM**, **RPD**, and **TPM** budgets in Analytics. Budget keys are a provider ID or `provider/model`; provider caps aggregate all models/accounts, while model caps apply per connection. An omitted or zero cap is unlimited. Cooldown reset clears the selected scope, including legacy account model locks.
+- Response caching is **off by default**. Enable `responseCacheEnabled` in settings or send `X-9R-Cache: true` for an explicit `"stream": false` JSON request. `X-9R-Cache: false` always bypasses caching; streaming requests and unsuccessful responses are never cached. Configure `responseCacheTtlSec` from 1–86400 seconds (default 300). Responses report `x-9r-cache: hit`, `miss`, or `bypass`.
+- Cache keys include the response-affecting request body, incoming key identity, and endpoint; different API keys never share cached responses. Full response bodies persist locally; expiry prevents replay, and expired entries are pruned opportunistically on writes. Enable caching only for content you intend to retain and reuse.
+- Run a manual provider/model probe from Analytics. Probes use normal credential routing, a finite timeout, and minimal output; models marked paid, premier, or Theos are skipped by default unless explicitly forced. There is no background probe scheduler.
+
+Dashboard APIs (normal dashboard authentication applies):
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/analytics?range=24h` | Summary, model metrics, hourly attempts, and up to 50 recent logical-request traces; optional `provider` and `model` filters |
+| `GET /api/rate-limits` | Current sliding usage, configured budgets, and active cooldowns |
+| `DELETE /api/rate-limits` | Reset cooldowns for the supplied provider/model/connection scope |
+| `POST /api/providers/probe` | Probe `{ "provider": "provider-id", "model": "model-id" }`; optional `connectionId` and explicit `force` |
+
+### Provider Request Quirks
+
+Custom provider configuration supports an alternate authentication header, case-insensitive custom header replacement/removal, and top-level request body injection/stripping. Configure provider-type defaults under `settings.providerOverrides`; custom node values in `providerNodes.data.providerSpecificData` take precedence. Body overrides run after provider-specific transformations.
+
+For a provider expecting a raw API key rather than a bearer token, set `authHeader` to `{ "header": "api-key", "scheme": "raw" }`. Use `customHeaders` for additional headers and `bodyOverrides` for `{ "inject": { "parameter": "value" }, "strip": ["unsupported_parameter"] }`. These settings affect upstream requests; keep secrets out of screenshots and exported configuration.
+
 ### 📝 Request Logging
 
 - Enable debug mode for full request/response logs
@@ -1486,6 +1510,90 @@ Notes:
 - **Database**: SQLite (better-sqlite3 / node:sqlite / sql.js fallback)
 - **Streaming**: Server-Sent Events (SSE)
 - **Auth**: OAuth 2.0 (PKCE) + JWT + API Keys
+
+---
+
+## Analytics and routing controls
+
+Open **Dashboard → Analytics** for logical-request KPIs, hourly requests/error rate,
+TTFT and latency comparisons, per-model latency percentiles/throughput, and ordered
+attempt traces. Filter by provider/model and the last 24 hours, 7 days, or 30 days.
+Missing timing samples are shown as unavailable rather than zero. Probe observations
+inform routing without counting as user requests; cache hits are identified separately.
+
+Combos support `fastest-ttft`, `lowest-latency`, `highest-success-rate`, and
+`rate-limit-aware` in addition to the existing strategies. Rankings use recent
+observations and explore unmeasured models. Capability matching still takes precedence;
+ordinary fallback, round-robin, smart routing, and fusion remain available.
+
+### Budgets and cooldowns
+
+The Analytics controls edit `settings.rateLimitBudgets` and show current RPM, RPD,
+TPM, and cooldowns. Configure scopes as a provider ID or `provider/model`:
+
+```json
+{
+  "rateLimitBudgets": {
+    "my-provider": { "rpm": 30, "rpd": 1000, "tpm": 20000 },
+    "my-provider/my-model": { "rpm": 10 }
+  }
+}
+```
+
+Zero or omitted limits mean unlimited. Model settings override individual provider
+settings; provider-wide caps also aggregate usage across models and accounts.
+Requests reserve estimated tokens before dispatch and reconcile actual usage on
+completion. Denied reservations do not consume another request. Scoped cooldown
+resets clear both the new cooldown records and matching legacy account locks;
+they do not erase usage or bypass configured budgets.
+
+### Optional response cache
+
+Caching is **off by default**. Enable `settings.responseCacheEnabled` in Analytics,
+or opt in per request with `X-9R-Cache: true`. `X-9R-Cache: false` always bypasses
+the cache, including when the setting is enabled. Only explicit `"stream": false`
+successful JSON responses are cached; streaming requests and errors bypass it.
+Responses report `x-9r-cache: hit`, `miss`, or `bypass`.
+
+`settings.responseCacheTtlSec` defaults to 300 seconds and accepts 1–86400.
+Keys include the response-affecting request body and incoming authorization/endpoint
+scope, with recursive object-key normalization. API keys are not stored in cache
+keys. Cached response bodies are persisted locally: enable this only when retaining
+those responses on disk is appropriate.
+
+### On-demand probes
+
+Use the Analytics probe controls or authenticated `POST /api/providers/probe` with
+`{"provider":"my-provider","model":"my-model"}`; optionally specify a
+`connectionId`. Probes use the normal credentials, limiter, and provider overrides,
+record timing, and have a finite timeout. Paid, premier, and Theos metadata are
+skipped by default (`healthProbeSkipPaid: true`). Explicit `force: true` can incur
+provider charges. There is no background probe scheduler.
+
+### Provider request quirks
+
+Compatible-provider create/edit dialogs and provider custom configuration expose
+an authentication header/scheme, custom headers, body injection JSON, and stripped
+top-level body keys. The API representation is:
+
+```json
+{
+  "authHeader": { "header": "api-key", "scheme": "raw" },
+  "customHeaders": { "X-Service-Mode": "code" },
+  "bodyOverrides": {
+    "inject": { "custom_option": true },
+    "strip": ["temperature"]
+  }
+}
+```
+
+Node settings override `settings.providerOverrides` defaults for that provider.
+Header replacement is case-insensitive; choosing a non-Authorization auth header
+removes the default Authorization header. Without an explicit auth override, native
+provider authentication is preserved. Body overrides apply after provider-specific
+request transformations. Use the dedicated auth field rather than placing secrets
+in custom headers; unsafe header names/values, oversized configuration, and
+prototype-pollution keys are rejected.
 
 ---
 

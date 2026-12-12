@@ -1,3 +1,19 @@
+# Unreleased
+
+## Features
+- **Request Inspector**: reveal individual captured requests behind dashboard authentication; edit request-scoped system prompts, messages, tools and parameters with section locks, JSON diffs and explicit replay confirmation. Replay text-only Chat Completions, Responses and Anthropic requests as JSON through configured routing; never execute tools. Keep drafts in memory, redact credentials, reject incomplete captures, bypass response caching, and retain replay metadata without request/response payload capture.
+- **Analytics**: add request/attempt KPIs, hourly traffic/errors, TTFT and latency comparisons, model percentiles/throughput, and ordered fallback traces with 24h/7d/30d filtering.
+- **Analytics detail**: add recorded input/output token trends, provider and connection breakdowns, categorized errors, searchable paginated request history, and readable provider names with raw IDs retained in attempt traces.
+- **Auto Routing**: add explicit `auto`, `auto:fast`, and `auto:reliable` text-only routing over administrator-approved free endpoints. Balanced combines TTFT, reliability, and quota headroom; manual priority breaks ties. Add live saved-config scores and accessible drag-and-drop priorities. Enforce API-key model access, exclude unavailable quota, bypass cache, retry only transient failures before response commit, and keep named-model/combo behavior unchanged.
+- **Combos**: add fastest-TTFT, lowest-latency, highest-success-rate, and rate-limit-aware routing with exploration for unmeasured models and unchanged capability precedence.
+- **Rate limits**: persist sliding RPM/RPD/TPM reservations, reconcile actual tokens, honor upstream cooldowns, and expose budget editing and scoped resets in Analytics.
+- **Response cache**: add opt-in, authorization/endpoint-scoped JSON response caching with per-entry TTL and explicit hit/miss/bypass headers; never cache streaming or failed responses.
+- **Provider quirks**: support node-over-provider authentication headers, custom header replacement/removal, and post-transform body injection/stripping with validated dashboard editors.
+- **Probes**: add authenticated on-demand provider/model health probes with timeouts and paid/premier/Theos protection; no background scheduler.
+
+## Fixes
+- **Persistence**: repair the previously unused cache and limiter scaffolds and add backup-versioned, additive telemetry/cache schema changes without rebuilding existing user tables.
+
 # v0.5.123 (2026-11-22)
 
 ## Features
